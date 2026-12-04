@@ -1,0 +1,18 @@
+[package]
+name = "rhine-geom"
+description = "Geometry asset codec: converts the archive's JSON vertex streams into a compact binary container with zero-copy views, plus gzip/brotli precompression."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"

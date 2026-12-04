@@ -30,3 +30,12 @@ deliverables/
 recordings/
 backups/
 research/
+
+# Rust 构建产物
+rust/target/
+
+# RGEOM 是构建产物：由 rust/target/release/rhine-encode 从同名 .json 生成，
+# 不进仓库（58 MB）。没有 Rust 工具链时 build 会跳过这一步，站点自动用 JSON 几何。
+*.rgeom
+*.rgeom.br
+*.rgeom.gz

@@ -14,7 +14,18 @@ async function run(file, env = {}) {
   });
 }
 await run('scripts/build.mjs');
-const server = spawn(process.execPath, ['scripts/server.mjs'], { cwd: root, env: { ...process.env, PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'] });
+
+// 服务器实现可切换：RHINE_SERVER=rust 用 Rust 二进制，否则用 Node 版。
+// Rust 服务是性能改写目标，两条实现共享同一套协议检查，切过去必须仍然全绿。
+const serverCommand = process.env.RHINE_SERVER === 'rust'
+  ? [path.join(root, 'rust/target/release/rhine-server'), []]
+  : [process.execPath, ['scripts/server.mjs']];
+if (process.env.RHINE_SERVER === 'rust') {
+  // 二进制不存在时给出可执行的提示，而不是让它以 ENOENT 失败得莫名其妙。
+  try { await fs.access(serverCommand[0]); }
+  catch { throw new Error(`未找到 Rust 服务 ${serverCommand[0]}；先运行 cd rust && cargo build --release -p rhine-server`); }
+}
+const server = spawn(serverCommand[0], serverCommand[1], { cwd: root, env: { ...process.env, PORT: '0', HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'inherit'] });
 try {
   const url = await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('服务器启动超时')), 15000);
@@ -31,6 +42,10 @@ try {
   await run('scripts/check.mjs', env);
   await run('scripts/verify.mjs', env);
   await run('scripts/verify-media.mjs', env);
+  if (process.env.RHINE_SERVER === 'rust') {
+    // 同一批请求在 Rust 与 Node 两个后端上逐字段对照。
+    await run('scripts/verify-rust-server.mjs', { ...env, RUST_URL: url });
+  }
   console.log('通过：独立构建、服务协议、桌面/手机交互及当前卡片媒体检查。');
 } finally {
   if (server.exitCode === null && server.signalCode === null) {

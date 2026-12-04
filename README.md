@@ -52,10 +52,50 @@ npm run dev
 - `src/rhine-shape.mjs`：莱茵生命三维轮廓生成。
 - `src/boot/upstream/`：RhineLabUI 登录代码及 MIT 许可；`src/boot/entry.js` / `boot.css` / `bridge.html` 为接入与深色适配。
 - `scripts/build.mjs`：内容适配、几何生成和原视觉基线校验。`public/` 为生成物与原站依赖资源。
+- `rust/`：Rust 重写的边缘服务与几何编解码，见[下文](#rust-加速)。
+
+## Rust 加速
+
+站点的性能热点不在业务逻辑，而在**几何资产的解析与传输**：65 个几何 JSON 合计 140 MB，最大的单个文件 31.8 MB，浏览器里 `JSON.parse` 要 92.5 ms。这一层已用 Rust 重写，并用 `.rgeom` 二进制容器替换原始 JSON 顶点数组。
+
+| | JSON | RGEOM | brotli |
+|---|---|---|---|
+| 站点实际加载的 5 个纯 JSON 几何 | 11.2 MB | 2.5 MB (22.3%) | 0.44 MB (4.0%) |
+| 全部 56 个几何（含未被场景引用的） | 126.4 MB | 34.0 MB (26.9%) | 9.4 MB (7.5%) |
+
+最大的一份是 About 场景的 `monogram-home.json`：10.25 MB → 2.15 MB，brotli 后 0.34 MB。浏览器端从「解析 10 MB JSON」变成「对 `ArrayBuffer` 建三个视图」，解析开销降到微秒级。前端只加一条探测分支：`.rgeom` 拿不到就自动回落原 JSON，所以**没有 Rust 工具链的机器构建出来的站点行为完全不变**。
+
+> 只有 5 个几何是纯 JSON 加载的。其余场景用 `.bin`（draco 压缩）或 `visible:false` 的备用节点，不走这条链路——实测浏览器里 `hits 7 / misses 0`。
+
+服务端（`rust/crates/server`，tokio + hyper）逐项对齐 `scripts/server.mjs`：静态文件、RFC 7233 Range、SPA 深链接、`/api/assistant/*` 站内搜索、`/ws` GameCenter 房间协议，另加 `.rgeom` 路由（预压缩兄弟文件优先、`ETag` + `If-None-Match` 304）。可用 `RHINE_SERVER=rust npm test` 让整套检查跑在 Rust 服务上。
+
+```sh
+cd rust && cargo build --release          # 编译服务与编码器
+./target/release/rhine-encode --dir ../public/assets/geometry \
+  --manifest ../.artifacts/rgeom-manifest.json   # 生成 .rgeom（幂等）
+./target/release/rhine-bench ../public/assets/geometry  # 体积与解析基准
+PORT=4199 ./target/release/rhine-server   # 用 Rust 服务跑站点
+cargo test --workspace --release          # 56 项测试
+```
+
+设计取舍与实测数据见 [`rust/README.md`](rust/README.md)，二进制格式规范见 [`rust/docs/rgeom-format.md`](rust/docs/rgeom-format.md)。云编译与产物在 [`.github/workflows/rust.yml`](.github/workflows/rust.yml)。
 
 ## 验证
 
 先启动服务，再运行 `npm run check`。它核验受保护模块、2577 项原始参数、shader、14 张原图尺寸与哈希、深链接、Range 与本地搜索。原仓库完整浏览器检查仍可用 `npm test`，记录输出到忽略目录 `.artifacts/`。本次另外使用桌面应用浏览器检查真实 WebGL 页面；桌面窄屏模拟不等于真实手机 GPU 验收。
+
+在没有独立 GPU 的机器上（容器、软渲染、内存受限的手机），`npm test` 需要的两处环境适配集中在 `scripts/browser.mjs`，不改动站点代码：
+
+- 原站会把软件渲染器判为不支持并跳转到 `unsupported.html`；检查环境只在浏览器上下文里改写 WebGL 的 renderer 报告值。
+- 站点按 `navigator.hardwareConcurrency` 创建 `max(min(核数,8),4)` 个 hydra worker，每个 draco/basis wasm 实例预留约 1GB 虚拟地址空间。检查环境把硬件并发数报低，站点就会创建更少但各自独立的 worker，既避开内存耗尽，也避免复用同一 worker 导致的状态错乱。
+
+```sh
+apt-get install -y xvfb mesa-utils libgl1-mesa-dri
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+DISPLAY=:99 PLAYWRIGHT_MESA=1 npm test
+```
+
+`RHINE_LOW_MEMORY=0` 关闭上述适配，`RHINE_HARDWARE_CONCURRENCY` 调整并发数，`RHINE_BOOT_TIMEOUT` 调整启动等待上限。
 
 主站音乐默认关闭。已移除 About 中无关的手机配对二维码、重复社交图标及原机构的聊天隐私提示。About 保留项目 GitHub、PRTS、鹰角官网与明日方舟官网；展品保留各自的 PRTS 原图来源链接。
 

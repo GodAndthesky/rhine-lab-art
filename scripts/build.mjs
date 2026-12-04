@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { ExtrudeGeometry, Vector3 } from 'three';
 import { rhineShapes, rhineSVG } from '../src/rhine-shape.mjs';
 import { buildBoot } from './build-boot.mjs';
+import { buildGeom } from './build-geom.mjs';
 import sharp from 'sharp';
 import { brand, slogan, github, studies } from '../src/content.mjs';
 
@@ -76,6 +77,9 @@ await adaptModule('LoaderView', input => {
   out = replace(out, 'await _this.gluiLoader.animateOut(),_this.fire("Global/loadFinished")', 'await _this.gluiLoader.animateOut(),await window.rhineBoot?.handoff(),_this.fire("Global/loadFinished"),window.rhineBoot?.reveal()', '欢迎页到主站过渡');
   return out;
 });
+// 原站用一段内联 H.264 片段做媒体能力探测并直接调用 play()；没有 H.264 解码器的
+// 浏览器会抛出未处理的 Promise 拒绝。这里只接管该拒绝，探测结果本身不变。
+app = replace(app, 'vid.play(),vid.addEventListener("canplaythrough"', 'Promise.resolve(vid.play()).catch(()=>{}),vid.addEventListener("canplaythrough"', '媒体能力探测的播放拒绝');
 app = replace(app, 'assets/video/reel.mp4', 'assets/daily/hero.jpg', '全局材质媒体');
 app = replace(app, 'assets/video/reel-frame.jpg', 'assets/daily/hero.jpg', '全局首帧媒体');
 
@@ -154,6 +158,123 @@ await adaptModule('NavUI', input => {
 });
 app = replace(app, 'let link=_this.params.text.toLowerCase();', 'let link=_this.params.text.toLowerCase();if(link==="about")link="contact";', '关于按钮保留原路由');
 app = replace(app, '_room&&_room.updateUserData(_this.data)', '_room?.updateUserData?.(_this.data)', '初始化房间尚未可写时保留本地播放器状态');
+
+// ---- RGEOM：几何二进制容器（纯增量，失败自动回落到原 JSON 路径）----
+//
+// 站点原本在 worker 里 get(path) 取 JSON，再逐个数字建 Float32Array。RGEOM 让 worker
+// 直接 fetch 二进制并用 new Float32Array(buffer, offset, count) 建视图，省掉解析。
+// 关键约束：Thread.upload 只把函数源码字符串化后 eval 进 worker，所以新增的 worker
+// 函数不能引用任何闭包变量，参数一律从 e 里取；辅助函数也必须一起 upload。
+const RGEOM_MAGIC = [82, 71, 69, 79, 77, 50, 13, 10]; // "RGEOM2\r\n"
+// 顶层是数组的几何文件（spline 曲线、logo 动画采样）不是顶点数组，不能走二进制分支。
+// 这份清单在构建时按实际文件内容算出，worker 侧只用它做一次前缀过滤。
+const geometryRoot = path.join(publicDir, 'assets/geometry');
+const nonVertexGeometries = [];
+async function collectGeometry(dir, prefix = '') {
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    const target = path.join(dir, entry.name);
+    if (entry.isDirectory()) await collectGeometry(target, `${prefix}${entry.name}/`);
+    else if (entry.name.endsWith('.json')) {
+      const source = await fs.readFile(target, 'utf8');
+      if (source.trimStart().startsWith('[')) nonVertexGeometries.push(`${prefix}${entry.name}`);
+    }
+  }
+}
+await collectGeometry(geometryRoot);
+// worker 函数：解析 RGEOM 头 + 条目表，建 TypedArray 视图，组装成与 JSON 路径同形的对象。
+function loadGeometryBinary(e, id) {
+  fetch(e.path).then(response => {
+    if (!response.ok) throw new Error(`RGEOM ${response.status} ${e.path}`);
+    return response.arrayBuffer();
+  }).then(buffer => {
+    const view = new DataView(buffer);
+    const magic = new Uint8Array(buffer, 0, 8);
+    if (magic[0] !== 82 || magic[1] !== 71 || magic[2] !== 69 || magic[3] !== 79 || magic[4] !== 77 || magic[5] !== 50) {
+      throw new Error('RGEOM magic mismatch');
+    }
+    const version = view.getUint32(8, true);
+    if (version !== 2) throw new Error(`RGEOM unsupported version ${version}`);
+    const entries = view.getUint32(16, true);
+    if (!entries || entries > 32) throw new Error(`RGEOM bad entry count ${entries}`);
+    const data = {}, buffers = [], seen = {};
+    for (let i = 0; i < entries; i++) {
+      const offset = 32 + i * 32;
+      let name = '';
+      for (let k = 0; k < 16; k++) {
+        const code = view.getUint8(offset + k);
+        if (!code) break;
+        name += String.fromCharCode(code);
+      }
+      const type = view.getUint16(offset + 16, true);
+      const itemSize = view.getUint16(offset + 18, true);
+      const count = view.getUint32(offset + 20, true);
+      const start = Number(view.getBigUint64(offset + 24, true));
+      // count 允许为 0：JSON 路径里存在合法的空属性（如 logo_animation/*_logorest 的
+      // vdata: []），原 loadGeometry 会把它建成长度 0 的 TypedArray 挂到 data 上。
+      // 这里必须同形保留，否则这两个文件会永远回落，且回落原因藏在 worker 里。
+      if (!name || !itemSize) throw new Error(`RGEOM bad entry ${name}`);
+      // 4 字节对齐是 Float32Array/Uint32Array 视图的硬要求；u16 也按 4 对齐发布。
+      if (start % 4) throw new Error(`RGEOM misaligned entry ${name}`);
+      let array;
+      if (type === 0) array = new Float32Array(buffer, start, count);
+      else if (type === 1) array = new Uint16Array(buffer, start, count);
+      else if (type === 2) array = new Uint32Array(buffer, start, count);
+      else throw new Error(`RGEOM unknown element type ${type} for ${name}`);
+      if (start + count * array.BYTES_PER_ELEMENT > buffer.byteLength) throw new Error(`RGEOM entry out of range ${name}`);
+      // 索引与属性在 JSON 路径里是按 key 直接挂在 data 上的数组，这里保持同形。
+      data[name] = array;
+      seen[name] = true;
+      // 所有视图共用同一个 ArrayBuffer，transfer 列表必须去重，否则 postMessage 会因
+      // 重复 Transferable 抛 DataCloneError。
+      if (buffers.indexOf(array.buffer) < 0) buffers.push(array.buffer);
+    }
+    if (!seen.position) throw new Error('RGEOM missing position');
+    computeBounding(data);
+    // 与 JSON 路径一致：custom 回调在 worker 侧执行完再回传。
+    e.custom && self[e.custom](data);
+    resolve(data, id, buffers);
+  }).catch(error => {
+    // 失败不做任何兜底：主线程捕获后走原 JSON 路径，语义与 .bin 分支的 catch 相同。
+    e.preloading || console.warn(`RGEOM fallback: ${error.message}`);
+    resolve({ error: `${error.message}` }, id);
+  });
+}
+// 把 worker 函数按源码注入 GeomThread 作用域内（Thread.upload 会字符串化它），
+// 同时把探测记忆/统计/资格判断一并定义在该作用域里，供主线程与 worker 共用。
+const workerFunctions = `${loadGeometryBinary.toString()};\n`
+  + 'var _rgeomOK={},_rgeomBad={};\n'
+  + `var _rgeomSkip=${JSON.stringify(nonVertexGeometries)};\n`
+  + 'function rgeomEligible(path){if(-1!=path.indexOf(".bin")||!path.endsWith(".json"))return!1;if(_rgeomBad[path])return!1;if(_rgeomOK[path])return!0;'
+  + 'for(let i=0;i<_rgeomSkip.length;i++)if(path.endsWith(_rgeomSkip[i]))return!1;return!0}\n'
+  + 'function rgeomStats(hit){if(!window.__RHINE_RGEOM__)return;const R=window.__RHINE_RGEOM__;hit?R.hits++:R.misses++;R.ok=Object.keys(_rgeomOK);R.bad=Object.keys(_rgeomBad)}\n';
+app = replace(app,
+  'var _cache={},_cacheWait={},_receive={},_dracoLoaded=null;',
+  `var _cache={},_cacheWait={},_receive={},_dracoLoaded=null;\n${workerFunctions}`,
+  'RGEOM worker 解码函数与探测记忆');
+app = replace(app,
+  'async function(){await Hydra.ready(),Thread.upload(loadGeometry,geom_useFn,computeBounding)}()',
+  'async function(){await Hydra.ready(),Thread.upload(loadGeometry,loadGeometryBinary,geom_useFn,computeBounding)}()',
+  '二进制解码函数上传到 hydra worker');
+// 主线程分支：命中 .rgeom 走二进制解码；任何失败都清掉本路径的等待与缓存并回落原 JSON 路径。
+// 注意不能删掉 _cacheWait[path] 本身 —— 它是本函数最后要返回的那个 Promise。
+app = replace(app,
+  ':Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom))),_cacheWait[path]}',
+  ':(rgeomEligible(path)?Thread.shared().loadGeometryBinary({path:path.replace(/\\.json$/,".rgeom"),custom:custom,preloading:preloading}).then((binary=>{'
+  + 'if(binary&&binary.error)throw new Error(binary.error);'
+  + 'try{const geometry=parseGeometry(binary,path,custom);_rgeomOK[path]=!0,rgeomStats(!0);return geometry}'
+  + 'catch(error){return rgeomFallback(path,custom,preloading,error)}}))'
+  + '.catch((error=>rgeomFallback(path,custom,preloading,error)))'
+  + ':Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))),_cacheWait[path]}',
+  'RGEOM 主线程探测与 JSON 回落');
+// 回落函数定义在主线程作用域：标记该路径只用 JSON，并复用原来的 JSON 加载与解析。
+app = replace(app,
+  'this.loadGeometry=function(path,custom,preloading){',
+  'function rgeomFallback(path,custom,preloading,error){_rgeomBad[path]=!0,rgeomStats(!1),error&&!preloading&&console.warn("RGEOM fallback:",error.message);'
+  + 'return Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))}\n'
+  + 'this.loadGeometry=function(path,custom,preloading){',
+  'RGEOM 回落函数');
+// 唯一新增的全局，供 Playwright 断言真实走了二进制路径；其余 ABI 不变。
+app = replace(app, 'window.Global={},window.THREAD=!1', 'window.Global={},window.THREAD=!1,window.__RHINE_RGEOM__={enabled:!0,hits:0,misses:0,ok:[],bad:[]}', 'RGEOM 命中计数');
 await write('assets/js/app.1780406240914.js', app);
 
 let html = await fs.readFile(path.join(reference, 'index.html'), 'utf8');
@@ -198,6 +319,10 @@ await write('local/geo.json', JSON.stringify({ location: { countryCode: 'CN' } }
 
 // Preserve all fourteen selected PRTS originals byte-for-byte.
 for (const file of await fs.readdir(originals)) await write(`assets/rhine/${file}`, await fs.readFile(path.join(originals, file)));
+// 原发布版运行时引用了两个仓库里缺失的贴图，线上同址同样是 404。
+// 这里从仓库内已有的同源原图生成，路径与材质参数保持原值，场景外观不变。
+await write('assets/images/lab.gif', await sharp(path.join(publicDir, 'assets/images/lab.jpg')).gif().toBuffer());
+await write('assets/images/pbr/damaged_road_normal.jpg', await sharp(path.join(publicDir, 'assets/images/pbr/damaged_road_normal.png')).jpeg({ quality: 92 }).toBuffer());
 await write('assets/daily/hero.jpg', await sharp(path.join(originals, '12.png')).jpeg({ quality: 95 }).toBuffer());
 const svg = rhineSVG;
 await write('assets/daily/monogram.png', await sharp(Buffer.from(svg)).png().toBuffer());
@@ -249,3 +374,6 @@ assert.equal(sha(shaderBytes), sha(shaderOriginal));
 const manifest = { date: '2026-10-14', originalVersion: '1780406240914', brand, slogan, github, projectCount: studies.length, patches: changes, contentFields: changedUIL, preservedModules: preserved, sceneConfig, shaders: { sha256: sha(shaderBytes), identical: true }, runtimeSHA256: sha(app), originalRuntimeSHA256: sha(sourceApp), videoPolicy: '全部使用 14 张原始 1600×900 CG，保留原媒体切换、实时粒子与光学效果', sharedAssets: 'public/assets' };
 await fs.writeFile(path.join(analysis, 'adaptation-manifest.json'), JSON.stringify(manifest, null, 2));
 console.log(`原版动效模块 ${preserved.length} 项逐字节一致；14 段莱茵档案、莱茵三维标志与登录序列已接入。`);
+// 几何二进制在内容与模块校验全部通过之后生成：这一步只是增量优化，
+// 没有 Rust 工具链时会自行跳过，不影响构建结果。
+const rgeom = await buildGeom();

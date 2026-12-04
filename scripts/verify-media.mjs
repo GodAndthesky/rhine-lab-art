@@ -1,14 +1,15 @@
 // 封面可复用，但原站媒体标识与激活条件必须只对应当前卡片。
-import { chromium } from './browser.mjs';
+import { chromium, pageInitScript, bootTimeout } from './browser.mjs';
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+if (pageInitScript) await page.addInitScript(pageInitScript);
 const report = { errors: [], states: [] };
 page.on('pageerror', error => report.errors.push(error.message));
 try {
   await page.goto(process.env.PREVIEW_URL || 'http://localhost:4199');
-  await page.waitForFunction(() => window.AppState && AppState.get('ViewController/visibleV') > .99, null, { timeout: 90000 });
+  await page.waitForFunction(() => window.AppState && AppState.get('ViewController/visibleV') > .99, null, { timeout: bootTimeout });
   await page.evaluate(() => CMSData.workPages.refresh(CMS_DATA.projects.slice(0, 14)));
   await page.waitForTimeout(4500);
   for (const fraction of [.08, .32, .64, .88]) {

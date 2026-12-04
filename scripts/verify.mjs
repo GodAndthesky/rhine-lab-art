@@ -1,5 +1,5 @@
 // 实际浏览器交互与原版对应状态对照；截图为工程检查，不替代用户验收。
-import { chromium, devices } from './browser.mjs';
+import { chromium, devices, pageInitScript, bootTimeout } from './browser.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,7 @@ async function inspect(mobile) {
   const url = base;
   const context = await browser.newContext(mobile ? { ...devices['Pixel 7'], viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 } : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
+  if (pageInitScript) await page.addInitScript(pageInitScript);
   const errors = [], graphicsErrors = [], missing = [], external = [], videoRequests = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', e => { if (/GL_INVALID_|OUT_OF_MEMORY|WebGL: too many errors/.test(e.text())) graphicsErrors.push(e.text()); });
@@ -41,7 +42,7 @@ async function inspect(mobile) {
   report.cases.push(item);
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => location.pathname.endsWith('/unsupported.html') || window.AppState && AppState.get('ViewController/visibleV') > .99 && AppState.get('FXScroll/initialized'), null, { timeout: 90000 });
+    await page.waitForFunction(() => location.pathname.endsWith('/unsupported.html') || window.AppState && AppState.get('ViewController/visibleV') > .99 && AppState.get('FXScroll/initialized'), null, { timeout: bootTimeout });
     assert.ok(!page.url().endsWith('/unsupported.html'), `当前浏览器被原站 GPU 检测拒绝：${JSON.stringify(report.graphics)}`);
     await page.evaluate(() => CMSData.workPages.refresh(CMS_DATA.projects.slice(0, 14)));
     await page.waitForTimeout(5500);

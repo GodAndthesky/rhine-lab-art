@@ -1,0 +1,162 @@
+name: Rust service
+
+# 云编译：在 GitHub Actions 的 x86_64 上构建、测试 Rust 边缘服务与几何编解码，
+# 并把 release 二进制作为产物上传，供 Ubuntu/VPS 直接部署。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: test (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            artifact: rhine-server-x86_64
+          - target: aarch64-unknown-linux-musl
+            artifact: rhine-server-aarch64-musl
+            cross: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('rust/**/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: Format check
+        working-directory: rust
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Tests
+        working-directory: rust
+        run: cargo test --workspace --release --target ${{ matrix.target }}
+        env:
+          RHINE_GEOMETRY_DIR: ${{ github.workspace }}/public/assets/geometry
+
+      - name: Install musl cross linker
+        if: matrix.cross
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Build release binary
+        working-directory: rust
+        run: cargo build --release --locked --bin rhine-server --target ${{ matrix.target }}
+
+      - name: Build encoder
+        working-directory: rust
+        run: cargo build --release --locked --bin rhine-encode --target ${{ matrix.target }}
+
+      - name: Report binary size
+        working-directory: rust
+        run: |
+          ls -lh target/${{ matrix.target }}/release/rhine-server target/${{ matrix.target }}/release/rhine-encode
+          size target/${{ matrix.target }}/release/rhine-server || true
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            rust/target/${{ matrix.target }}/release/rhine-server
+            rust/target/${{ matrix.target }}/release/rhine-encode
+          if-no-files-found: error
+          retention-days: 14
+
+  # 端到端：用 Rust 二进制真的把站点服务起来，跑仓库原有的 check 与几何校验。
+  e2e:
+    name: e2e (rust server + site checks)
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            rust/target
+          key: ${{ runner.os }}-e2e-cargo-${{ hashFiles('rust/**/Cargo.toml', 'rust/Cargo.lock') }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build site (with RGEOM)
+        run: cargo build --release --locked --bin rhine-encode && npm run build
+        env:
+          RHINE_ENCODE_BIN: ${{ github.workspace }}/rust/target/release/rhine-encode
+
+      - name: Start Rust server
+        run: |
+          cargo build --release --locked --bin rhine-server
+          PORT=4199 HOST=127.0.0.1 ./rust/target/release/rhine-server &
+          for i in $(seq 1 50); do
+            curl -sf http://127.0.0.1:4199/__health > /dev/null && exit 0
+            sleep 0.2
+          done
+          echo "server did not become healthy" >&2
+          exit 1
+
+      - name: Site protocol checks
+        run: npm run check
+        env:
+          PREVIEW_URL: http://127.0.0.1:4199
+
+      - name: Compare against Node server
+        run: node scripts/verify-rust-server.mjs
+        env:
+          RUST_URL: http://127.0.0.1:4199
+          NODE_URL: http://127.0.0.1:4199
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-e2e-logs
+          path: .artifacts/*.json
+          include-hidden-files: true
+          retention-days: 3
