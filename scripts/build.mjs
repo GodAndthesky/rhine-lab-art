@@ -246,7 +246,13 @@ const workerFunctions = `${loadGeometryBinary.toString()};\n`
   + `var _rgeomSkip=${JSON.stringify(nonVertexGeometries)};\n`
   + 'function rgeomEligible(path){if(-1!=path.indexOf(".bin")||!path.endsWith(".json"))return!1;if(_rgeomBad[path])return!1;if(_rgeomOK[path])return!0;'
   + 'for(let i=0;i<_rgeomSkip.length;i++)if(path.endsWith(_rgeomSkip[i]))return!1;return!0}\n'
-  + 'function rgeomStats(hit){if(!window.__RHINE_RGEOM__)return;const R=window.__RHINE_RGEOM__;hit?R.hits++:R.misses++;R.ok=Object.keys(_rgeomOK);R.bad=Object.keys(_rgeomBad)}\n';
+  + 'function rgeomStats(hit){if(!window.__RHINE_RGEOM__)return;const R=window.__RHINE_RGEOM__;hit?R.hits++:R.misses++;R.ok=Object.keys(_rgeomOK);R.bad=Object.keys(_rgeomBad)}\n'
+  // 必须写成**函数声明**并落在语句位置（这里是 `var _cache=...;` 之后的语句序列）。
+  // 早先的版本把它插进 `this.caching=!0,async function(){}(),<这里>` 的逗号表达式里，
+  // 那样它只是命名函数表达式，名字不会绑定到作用域：主线程一调用就抛
+  // `rgeomFallback is not defined`，玩家看到的是整站启动失败。
+  + 'function rgeomFallback(path,custom,preloading,error){_rgeomBad[path]=!0,rgeomStats(!1),error&&!preloading&&console.warn("RGEOM fallback:",error.message);'
+  + 'return Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))}\n';
 app = replace(app,
   'var _cache={},_cacheWait={},_receive={},_dracoLoaded=null;',
   `var _cache={},_cacheWait={},_receive={},_dracoLoaded=null;\n${workerFunctions}`,
@@ -266,13 +272,6 @@ app = replace(app,
   + '.catch((error=>rgeomFallback(path,custom,preloading,error)))'
   + ':Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))),_cacheWait[path]}',
   'RGEOM 主线程探测与 JSON 回落');
-// 回落函数定义在主线程作用域：标记该路径只用 JSON，并复用原来的 JSON 加载与解析。
-app = replace(app,
-  'this.loadGeometry=function(path,custom,preloading){',
-  'function rgeomFallback(path,custom,preloading,error){_rgeomBad[path]=!0,rgeomStats(!1),error&&!preloading&&console.warn("RGEOM fallback:",error.message);'
-  + 'return Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))}\n'
-  + 'this.loadGeometry=function(path,custom,preloading){',
-  'RGEOM 回落函数');
 // 唯一新增的全局，供 Playwright 断言真实走了二进制路径；其余 ABI 不变。
 app = replace(app, 'window.Global={},window.THREAD=!1', 'window.Global={},window.THREAD=!1,window.__RHINE_RGEOM__={enabled:!0,hits:0,misses:0,ok:[],bad:[]}', 'RGEOM 命中计数');
 await write('assets/js/app.1780406240914.js', app);
