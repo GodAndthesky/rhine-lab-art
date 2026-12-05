@@ -49,7 +49,10 @@ async function startServer() {
     const server = spawn(rustBinary, [], {
       cwd: root,
       env: { ...process.env, PORT: '0', HOST: '127.0.0.1', RHINE_ROOT: path.join(root, 'public') },
-      stdio: ['ignore', 'pipe', 'inherit']
+      // stderr 必须是 pipe：下面两个流都要挂 onData。写 'inherit' 会让
+      // server.stderr 变成 null，`.on` 直接抛 TypeError，整个脚本在断言之前就死掉——
+      // 而这种崩溃看起来像「检查失败」，实际上一条断言都没跑过。
+      stdio: ['ignore', 'pipe', 'pipe']
     });
     const url = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('服务器启动超时')), 15000);
