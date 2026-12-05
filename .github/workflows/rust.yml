@@ -114,7 +114,7 @@ jobs:
     name: e2e (rust server + site checks)
     runs-on: ubuntu-latest
     needs: test
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -186,6 +186,23 @@ jobs:
         env:
           RUST_URL: http://127.0.0.1:4199
           NODE_URL: http://127.0.0.1:4198
+
+      # 真实浏览器里走一遍二进制几何路径。这是唯一能证明前端接线可用的检查，
+      # 且必须跑在有 Rust 工具链的 job 里——没有 `.rgeom` 时前端会正确地
+      # 退回 JSON，看起来也是绿的，但什么都没验到。
+      - name: Install browser for RGEOM verification
+        run: |
+          npx playwright install --with-deps chromium
+          sudo apt-get install -y libgl1-mesa-dri libegl-mesa0
+
+      - name: Verify RGEOM in a real browser
+        run: xvfb-run --auto-servernum node scripts/verify-rgeom.mjs
+        env:
+          RHINE_SERVER: rust
+          RHINE_HARDWARE_CONCURRENCY: '4'
+          RHINE_BOOT_TIMEOUT: '300000'
+          PLAYWRIGHT_MESA: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
 
       - name: Upload logs
         if: failure()
