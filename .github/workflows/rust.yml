@@ -7,10 +7,16 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
+      # e2e job 会构建站点并在真实浏览器里验 RGEOM，脚本或站点源改了也必须跟跑，
+      # 否则这条检查只会在动 Rust 时被触发，等于给它留了个静默失效的口子。
+      - 'scripts/**'
+      - 'src/**'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'scripts/**'
+      - 'src/**'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
 
