@@ -457,7 +457,11 @@ fn rgeom_route_honours_range_on_the_encoded_variant() {
             Some(format!("bytes 0-63/{size}").as_str()),
             "{label}"
         );
-        assert_eq!(head.body, full.body[..64], "{label}: 区间字节应与全额前缀一致");
+        assert_eq!(
+            head.body,
+            full.body[..64],
+            "{label}: 区间字节应与全额前缀一致"
+        );
 
         let mut tail_headers = extra.clone();
         tail_headers.push(("Range", "bytes=-5"));
