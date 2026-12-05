@@ -45,6 +45,9 @@ try {
   if (process.env.RHINE_SERVER === 'rust') {
     // 同一批请求在 Rust 与 Node 两个后端上逐字段对照。
     await run('scripts/verify-rust-server.mjs', { ...env, RUST_URL: url });
+    // 真实浏览器里走一遍二进制几何路径。这个脚本原先没有任何入口调用，
+    // 且默认起的是 Node 服务端（没有 .rgeom 特判），等于一直没验到东西。
+    await run('scripts/verify-rgeom.mjs', { ...env, RHINE_SERVER: 'rust' });
   }
   console.log('通过：独立构建、服务协议、桌面/手机交互及当前卡片媒体检查。');
 } finally {

@@ -35,7 +35,37 @@ const SCENES = [
   ['footer', 'Footer', .62]
 ];
 
+// 默认验证 Node 版服务端；设 RHINE_SERVER=rust 时换成 Rust 二进制，
+// 这样压缩协商、Range、ETag 这些只有 Rust 侧才有的行为也能被验到。
+const useRust = process.env.RHINE_SERVER === 'rust';
+const rustBinary = path.join(root, 'rust/target/release/rhine-server');
+
 async function startServer() {
+  if (useRust) {
+    const { existsSync } = await import('node:fs');
+    if (!existsSync(rustBinary)) {
+      throw new Error(`未找到 Rust 服务端 ${rustBinary}；先运行 cd rust && cargo build --release -p rhine-server`);
+    }
+    const server = spawn(rustBinary, [], {
+      cwd: root,
+      env: { ...process.env, PORT: '0', HOST: '127.0.0.1', RHINE_ROOT: path.join(root, 'public') },
+      stdio: ['ignore', 'pipe', 'inherit']
+    });
+    const url = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('服务器启动超时')), 15000);
+      let buffer = '';
+      const onData = chunk => {
+        buffer += chunk.toString();
+        const found = buffer.match(/http:\/\/localhost:(\d+)/) || buffer.match(/127\.0\.0\.1:(\d+)/);
+        if (found) { clearTimeout(timer); resolve(`http://127.0.0.1:${found[1]}`); }
+      };
+      server.stdout.on('data', onData);
+      server.stderr.on('data', onData);
+      server.once('error', error => { clearTimeout(timer); reject(error); });
+      server.once('exit', code => { clearTimeout(timer); reject(new Error(`服务器提前退出：${code}`)); });
+    });
+    return { server, url };
+  }
   const server = spawn(process.execPath, ['scripts/server.mjs'], { cwd: root, env: { ...process.env, PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'] });
   const url = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('服务器启动超时')), 15000);

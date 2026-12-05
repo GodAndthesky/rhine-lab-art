@@ -35,6 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::io::ReaderStream;
 
+use rhine_geom::GeomError;
 use rooms::{Member, Rooms};
 use search::Archive;
 
@@ -504,8 +505,8 @@ async fn serve_rgeom(
         Ok(variant) => variant,
         Err(error) => {
             // 非几何 JSON（spline 曲线）按「资源不存在」处理，与原版对缺文件的态度一致。
-            let message = format!("{error:?}");
-            if message.contains("NotGeometry") {
+            // 按变体匹配而不是匹配 `Debug` 文本：后者一改派生格式就会静默错位。
+            if matches!(error, GeomError::NotGeometry(_)) {
                 app.record_missing(pathname);
                 return Ok(json_response(
                     StatusCode::NOT_FOUND,
@@ -526,6 +527,7 @@ async fn serve_rgeom(
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, &variant.etag)
             .header(VARY, "Accept-Encoding")
+            .header(hyper::header::ACCEPT_RANGES, "bytes")
             .header(CACHE_CONTROL, "no-cache")
             .body(empty_body())
             .map_err(|error| error.to_string());
@@ -537,11 +539,35 @@ async fn serve_rgeom(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let (bytes, encoding) = variant.negotiate(accept);
-    let length = bytes.len();
-    let is_head = request.method() == Method::HEAD;
+    // Range 必须切在「实际发出去的那串字节」上。协商可能返回 gzip/brotli 变体，
+    // 在裸 RGEOM 上算区间会给出错误的偏移，所以顺序是先协商、后切分。
+    let size = bytes.len() as u64;
+    let range = static_files::parse_range(
+        request
+            .headers()
+            .get(RANGE)
+            .and_then(|value| value.to_str().ok()),
+        size,
+    );
+    let (status, start, end) = match range {
+        static_files::RangeOutcome::Whole => (StatusCode::OK, 0, size.saturating_sub(1)),
+        static_files::RangeOutcome::Partial { start, end } => {
+            (StatusCode::PARTIAL_CONTENT, start, end)
+        }
+        static_files::RangeOutcome::Unsatisfiable => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(CONTENT_RANGE, format!("bytes */{size}"))
+                .header(CACHE_CONTROL, "no-cache")
+                .body(empty_body())
+                .map_err(|error| error.to_string());
+        }
+    };
 
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let is_head = request.method() == Method::HEAD;
     let mut builder = Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(CONTENT_TYPE, "application/octet-stream")
         .header(hyper::header::ACCEPT_RANGES, "bytes")
         .header(CACHE_CONTROL, "no-cache")
@@ -551,12 +577,16 @@ async fn serve_rgeom(
     if let Some(encoding) = encoding {
         builder = builder.header(CONTENT_ENCODING, encoding);
     }
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+    }
     // `Bytes::from_owner` 让 `Arc<[u8]>` 零拷贝变成响应体——9 MB 的 tree.rgeom
     // 若走 `copy_from_slice` 每个请求都要多复制一次整个缓冲区。
-    let body = if is_head {
+    // 部分区间同理：`slice` 只做引用计数，不复制底层缓冲区。
+    let body = if is_head || length == 0 {
         empty_body()
     } else {
-        full_body(Bytes::from_owner(bytes.clone()))
+        full_body(Bytes::from_owner(bytes.clone()).slice(start as usize..=end as usize))
     };
     builder.body(body).map_err(|error| error.to_string())
 }

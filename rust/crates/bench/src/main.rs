@@ -12,9 +12,13 @@ use sha2::{Digest, Sha256};
 
 use rhine_geom::{decode_view, encode_json, precompress};
 
-/// Node.js 24 在同类 aarch64 手机上实测的 `JSON.parse` 基线（毫秒）。
-/// 由 `scripts/bench-geom.mjs` 在同一机器上重新测量；这里保留数值供对比展示，
-/// 不参与断言，避免机器差异导致误报。
+/// Node.js 24 在同类 aarch64 手机上的 `JSON.parse` 参考耗时（毫秒）。
+///
+/// 这是一次手测留下的量级参照，**没有生成脚本，也不参与断言**：同一台机器
+/// 连跑多次的波动可达 3 倍（见 `rust/README.md` 的说明），把它当成精确基线
+/// 会误导。要重新测量请就地改这里的数值，或直接用 Node 跑 `JSON.parse` 对比。
+///
+/// 第三个字段（字节数）当前无人读取，保留是因为未来若要按体积换算吞吐会用上。
 const NODE_BASELINES_MS: &[(&str, f64, u64)] = &[
     ("tree_room/tree.json", 92.5, 31_790_000),
     ("tree_room/tree_trunk.json", 59.2, 19_700_000),

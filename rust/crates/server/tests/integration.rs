@@ -426,6 +426,71 @@ fn rgeom_route_serves_valid_container_with_negotiation() {
 }
 
 #[test]
+fn rgeom_route_honours_range_on_the_encoded_variant() {
+    let server = start_server();
+    let path = "/assets/geometry/home/jellyfish.rgeom";
+
+    // Range 必须切在协商后的那串字节上。identity 与 br 的长度不同，
+    // 若在裸 RGEOM 上算区间再套到压缩体上，偏移就是错的。
+    for (label, extra, expect_encoding) in [
+        ("identity", Vec::new(), None),
+        ("brotli", vec![("Accept-Encoding", "br")], Some("br")),
+    ] {
+        let full = get(&server.base, path, &extra);
+        assert_eq!(full.status, 200, "{label}: 全额请求应为 200");
+        assert_eq!(full.header("content-encoding"), expect_encoding, "{label}");
+        assert_eq!(
+            full.header("accept-ranges"),
+            Some("bytes"),
+            "{label}: 既然声明了就真的支持"
+        );
+        let size = full.body.len() as u64;
+        assert!(size > 64, "{label}: 样本太小，测不出偏移");
+
+        let mut head_headers = extra.clone();
+        head_headers.push(("Range", "bytes=0-63"));
+        let head = get(&server.base, path, &head_headers);
+        assert_eq!(head.status, 206, "{label}: 区间请求应为 206");
+        assert_eq!(head.body.len(), 64, "{label}");
+        assert_eq!(
+            head.header("content-range"),
+            Some(format!("bytes 0-63/{size}").as_str()),
+            "{label}"
+        );
+        assert_eq!(head.body, full.body[..64], "{label}: 区间字节应与全额前缀一致");
+
+        let mut tail_headers = extra.clone();
+        tail_headers.push(("Range", "bytes=-5"));
+        let tail = get(&server.base, path, &tail_headers);
+        assert_eq!(tail.status, 206, "{label}");
+        assert_eq!(tail.body, full.body[full.body.len() - 5..], "{label}");
+
+        let mut beyond_headers = extra.clone();
+        beyond_headers.push(("Range", "bytes=99999999-"));
+        let beyond = get(&server.base, path, &beyond_headers);
+        assert_eq!(beyond.status, 416, "{label}: 越界应为 416");
+        assert_eq!(
+            beyond.header("content-range"),
+            Some(format!("bytes */{size}").as_str()),
+            "{label}"
+        );
+        assert!(beyond.body.is_empty(), "{label}");
+
+        // 304 也要带 ACCEPT_RANGES，否则 200 声明、304 又取消，自相矛盾。
+        let etag = full.header("etag").expect("应带 ETag").to_string();
+        let mut reval_headers = extra.clone();
+        reval_headers.push(("If-None-Match", &etag));
+        let revalidated = get(&server.base, path, &reval_headers);
+        assert_eq!(revalidated.status, 304, "{label}");
+        assert_eq!(
+            revalidated.header("accept-ranges"),
+            Some("bytes"),
+            "{label}: 304 不该收回 Range 承诺"
+        );
+    }
+}
+
+#[test]
 fn rgeom_route_404s_for_non_geometry_json() {
     let server = start_server();
     // spline 曲线是顶层数组，不是 BufferGeometry，应回 404 让前端回落。
