@@ -39,3 +39,8 @@ rust/target/
 *.rgeom
 *.rgeom.br
 *.rgeom.gz
+
+# 构建期由 sharp 从同名原图转出的派生图片（lab.jpg -> lab.gif，
+# pbr/*.png -> *.jpg）。public/ 是生成目录，这些不进仓库。
+public/assets/images/lab.gif
+public/assets/images/pbr/damaged_road_normal.jpg
