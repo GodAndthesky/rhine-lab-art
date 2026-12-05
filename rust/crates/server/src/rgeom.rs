@@ -317,7 +317,7 @@ mod tests {
         for header in ["br;q=abc", "br;q=2", "br;q=-1", "gzip;q=nope", "br;q="] {
             let (bytes, encoding) = variant.negotiate(header);
             assert_eq!(encoding, None, "{header}: 畸形 q 不能选任何压缩编码");
-            assert_eq!(&*bytes, &[1u8], "{header}: 应回落到 identity");
+            assert_eq!(bytes.as_ref(), &[1u8], "{header}: 应回落到 identity");
         }
 
         // 合法但被禁用的权重仍然生效。
@@ -327,7 +327,7 @@ mod tests {
         // 全为 0 时回落到 identity。
         let (bytes, encoding) = variant.negotiate("br;q=0, gzip;q=0");
         assert_eq!(encoding, None);
-        assert_eq!(&*bytes, &[1u8]);
+        assert_eq!(bytes.as_ref(), &[1u8]);
     }
 
     #[test]
