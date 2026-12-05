@@ -272,8 +272,17 @@ app = replace(app,
   + '.catch((error=>rgeomFallback(path,custom,preloading,error)))'
   + ':Thread.shared().loadGeometry({path:path,custom:custom,preloading:preloading}).then((data=>parseGeometry(data,path,custom)))),_cacheWait[path]}',
   'RGEOM 主线程探测与 JSON 回落');
+// 先跑几何编码，再决定要不要把探测开关打开。
+// 顺序很关键：没有 Rust 工具链的机器（包括只跑站点检查的 CI）拿不到 .rgeom，
+// 这时若仍让前端去探测，浏览器会为每个几何打一次 404——既浪费一次往返，
+// 也会被 `verify.mjs` 的「无缺失资源」断言判失败。没有产物就直接关掉。
+const rgeom = await buildGeom();
+const rgeomReady = rgeom.status === 'built' && (rgeom.files ?? 0) > 0;
+if (!rgeomReady) console.log(`RGEOM：本次构建没有产出二进制（${rgeom.status}），前端保持 JSON 路径，不做探测。`);
 // 唯一新增的全局，供 Playwright 断言真实走了二进制路径；其余 ABI 不变。
-app = replace(app, 'window.Global={},window.THREAD=!1', 'window.Global={},window.THREAD=!1,window.__RHINE_RGEOM__={enabled:!0,hits:0,misses:0,ok:[],bad:[]}', 'RGEOM 命中计数');
+app = replace(app, 'window.Global={},window.THREAD=!1', `window.Global={},window.THREAD=!1,window.__RHINE_RGEOM__={enabled:${rgeomReady},hits:0,misses:0,ok:[],bad:[]}`, 'RGEOM 命中计数');
+// `rgeomEligible` 的第一道闸就是这里的开关：关掉之后连 .rgeom 请求都不会发出。
+app = replace(app, 'function rgeomEligible(path){', `function rgeomEligible(path){if(!window.__RHINE_RGEOM__||!window.__RHINE_RGEOM__.enabled)return!1;`, 'RGEOM 开关闸门');
 await write('assets/js/app.1780406240914.js', app);
 
 let html = await fs.readFile(path.join(reference, 'index.html'), 'utf8');
@@ -373,6 +382,4 @@ assert.equal(sha(shaderBytes), sha(shaderOriginal));
 const manifest = { date: '2026-10-14', originalVersion: '1780406240914', brand, slogan, github, projectCount: studies.length, patches: changes, contentFields: changedUIL, preservedModules: preserved, sceneConfig, shaders: { sha256: sha(shaderBytes), identical: true }, runtimeSHA256: sha(app), originalRuntimeSHA256: sha(sourceApp), videoPolicy: '全部使用 14 张原始 1600×900 CG，保留原媒体切换、实时粒子与光学效果', sharedAssets: 'public/assets' };
 await fs.writeFile(path.join(analysis, 'adaptation-manifest.json'), JSON.stringify(manifest, null, 2));
 console.log(`原版动效模块 ${preserved.length} 项逐字节一致；14 段莱茵档案、莱茵三维标志与登录序列已接入。`);
-// 几何二进制在内容与模块校验全部通过之后生成：这一步只是增量优化，
-// 没有 Rust 工具链时会自行跳过，不影响构建结果。
-const rgeom = await buildGeom();
+// 几何二进制已在写出 app.js 之前生成（见上文 rgeomReady），这里不再重复调用。
