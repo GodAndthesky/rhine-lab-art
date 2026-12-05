@@ -64,7 +64,14 @@ fn parse_quality(accept: &str, token: &str) -> Option<f32> {
         for parameter in pieces {
             let parameter = parameter.trim();
             if let Some(rest) = parameter.strip_prefix("q=") {
-                quality = rest.parse().unwrap_or(0.0);
+                // RFC 7231 §5.3.1：q 只能是 0–1 的三位小数。畸形值（`q=abc`、
+                // `q=2`）整条视为无效偏好，按 0 处理即可——绝不能当作「接受」，
+                // 否则客户端收到声明为压缩、实际未压缩的响应。这里不 panic，
+                // 也不打日志：请求头由客户端控制，噪音没有意义。
+                quality = match rest.trim().parse::<f32>() {
+                    Ok(value) if (0.0..=1.0).contains(&value) => value,
+                    _ => 0.0,
+                };
             }
         }
         if name.eq_ignore_ascii_case(token) {
@@ -296,6 +303,31 @@ mod tests {
         // br 被显式禁用时只能走 gzip。
         let (_, encoding) = variant.negotiate("gzip, br;q=0");
         assert_eq!(encoding, Some("gzip"));
+    }
+
+    #[test]
+    fn malformed_or_out_of_range_quality_never_means_accept() {
+        let variant = Variant {
+            identity: Arc::from(vec![1u8]),
+            gzip: Some(Arc::from(vec![0x1f, 0x8b])),
+            brotli: Some(Arc::from(vec![9u8])),
+            etag: "\"x\"".into(),
+        };
+        // 畸形 q 若被当成 1.0，就会发出「声明压缩、实际裸体」的响应。
+        for header in ["br;q=abc", "br;q=2", "br;q=-1", "gzip;q=nope", "br;q="] {
+            let (bytes, encoding) = variant.negotiate(header);
+            assert_eq!(encoding, None, "{header}: 畸形 q 不能选任何压缩编码");
+            assert_eq!(&*bytes, &[1u8], "{header}: 应回落到 identity");
+        }
+
+        // 合法但被禁用的权重仍然生效。
+        let (_, encoding) = variant.negotiate("br;q=0.000, gzip;q=0.5");
+        assert_eq!(encoding, Some("gzip"), "br 权重为 0 时只能退到 gzip");
+
+        // 全为 0 时回落到 identity。
+        let (bytes, encoding) = variant.negotiate("br;q=0, gzip;q=0");
+        assert_eq!(encoding, None);
+        assert_eq!(&*bytes, &[1u8]);
     }
 
     #[test]

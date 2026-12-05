@@ -82,7 +82,11 @@ pub struct AttrInfo {
 }
 
 impl AttrInfo {
-    /// 属性名（去掉补零）。名字来自受控资产，非法 UTF-8 时退回空串。
+    /// 属性名（去掉补零）。
+    ///
+    /// 名字来自受控资产，正常不会出现非法 UTF-8。若真的出现，这里退回空串而不是
+    /// panic——编码期已经限制过名字来源，解码期不该因为一个坏字节让整个文件不可读。
+    /// 代价是异常文件会表现为「少一个属性」而非明确报错，排查时先看 `attrs()` 的原始字节。
     pub fn name(&self) -> &str {
         std::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
     }
@@ -868,6 +872,9 @@ fn scan_typed_wrapper(
         if key == "array" && scanner.peek() == Some(b'[') {
             scan_array(scanner, columns, name, item_size)?;
         } else if key == "itemSize" {
+            // 畸形或非正的 `itemSize` 按「未提供」处理，回落到按属性名推断。
+            // 已知资产里该字段都是干净整数；把它当错误会让一个坏字段连累整个文件，
+            // 而名字推断对现有数据就是正确结果。
             let value = scanner.parse_u32().unwrap_or(0);
             item_size = u16::try_from(value).ok().filter(|size| *size > 0);
         } else {
