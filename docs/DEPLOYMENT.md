@@ -14,6 +14,46 @@
 
 检查首页、`/work/daybreak` 等深链接、十四幅展品、音乐与 `/ws`。证书续期需要单独验证。域名合规要求与云平台账户流程由部署者按实际环境办理；本仓库不记录任何个人备案或账户信息。
 
+## 更新到 RGEOM 版本
+
+线上如果还停留在旧构建（`.rgeom` 返回 404、几何仍是原始 JSON），按下面两种方式之一更新。
+两者都不在服务器上编译 Rust。
+
+### 从 CI 产物更新（推荐）
+
+编译只发生在 GitHub Actions。`Rust service` 每次跑绿都会把 `rhine-encode` 上传成产物，保留 14 天。
+
+```bash
+# 服务器上，需要先装 gh 并 gh auth login
+./deploy/fetch-and-deploy.sh aarch64 /opt/rhine-lab   # ARM 机器
+./deploy/fetch-and-deploy.sh x86_64  /opt/rhine-lab   # x86_64 机器
+```
+
+它会拉最新一次成功的运行、取出对应架构的产物，然后交给 `deploy-rgeom.sh`。
+
+### 手动指定二进制
+
+```bash
+# 从 Actions 页面下载 rhine-server-x86_64 或 rhine-server-aarch64-musl，解压后：
+sudo ./deploy/deploy-rgeom.sh ./rhine-server-aarch64-musl /opt/rhine-lab
+```
+
+### 脚本做了什么
+
+`deploy/deploy-rgeom.sh` 按顺序做这几件事，任何一步失败都会停下并说明原因：
+
+1. 校验运行目录确实是项目（有 `package.json` 和 `scripts/build.mjs`）
+2. 把 `rhine-encode` 装到 `<目录>/bin/`，核对架构与主机一致，并实际执行一次
+3. 用 `RHINE_ENCODE_BIN` 指向新二进制后跑 `npm run build`
+4. 确认 `public/` 下真的产出了 `.rgeom`，打印 `monogram-home.rgeom` 的大小
+5. 重启 systemd 服务，轮询端口直到真正响应（不是固定 sleep）
+6. 打印三项验收：首页、`.rgeom` 无压缩、`.rgeom` brotli
+
+第 3 步是关键：`build-geom.mjs` 优先读 `RHINE_ENCODE_BIN`，找不到才回落到
+`rust/target/release/rhine-encode`。所以服务器上不需要 Rust 工具链。
+
+如果更新前 `.rgeom` 是 404，更新后应该变成 200，且 brotli 那一行的字节数明显小于无压缩那行。
+
 ## Render 模板
 
 连接仓库并使用根目录的 `render.yaml`。构建命令为 `npm ci --include=dev && npm run build`，启动命令为 `npm start`。模板声明 `plan: free`，实际可用性、费用和限额以创建时的平台页面为准；该模板不构成已部署或国内可达的保证。
